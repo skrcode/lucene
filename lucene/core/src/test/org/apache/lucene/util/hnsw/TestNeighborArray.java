@@ -18,6 +18,8 @@
 package org.apache.lucene.util.hnsw;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.Bits;
 
@@ -433,6 +435,89 @@ public class TestNeighborArray extends LuceneTestCase {
     neighbors.sort(scorer);
     assertScoresEqual(new float[] {1.0f, 0.9f, 0.8f, 0.7f}, neighbors);
     assertNodesEqual(new int[] {0, 2, 1, 3}, neighbors);
+  }
+
+  // addAndEnsureDiversity delegates the non-diversity check in NeighborArray to
+  // RandomVectorScorer#bulkScore. These tests lock the exact node removed for both the
+  // "candidate itself is unchecked" and "candidate checked against unchecked nodes" branches, as
+  // well as the no-removal-found fallback, so that path can be safely refactored.
+  public void testAddAndEnsureDiversityRemovesUncheckedCandidate() throws IOException {
+    NeighborArray neighbors = new NeighborArray(3, true);
+    neighbors.addInOrder(10, 0.9f);
+    neighbors.addInOrder(11, 0.8f);
+
+    MatrixScorer scorer = new MatrixScorer();
+    scorer.setSimilarity(11, 12, 0.75f);
+    scorer.setSimilarity(12, 10, 0.95f);
+
+    neighbors.addAndEnsureDiversity(12, 0.85f, 99, scorer);
+
+    assertScoresEqual(new float[] {0.9f, 0.8f}, neighbors);
+    assertNodesEqual(new int[] {10, 11}, neighbors);
+  }
+
+  public void testAddAndEnsureDiversityRemovesCheckedCandidate() throws IOException {
+    NeighborArray neighbors = new NeighborArray(3, true);
+    neighbors.addInOrder(10, 0.9f);
+    neighbors.addInOrder(11, 0.8f);
+
+    MatrixScorer scorer = new MatrixScorer();
+    scorer.setSimilarity(11, 12, 0.95f);
+    scorer.setSimilarity(12, 10, 0.1f);
+
+    neighbors.addAndEnsureDiversity(12, 0.85f, 99, scorer);
+
+    assertScoresEqual(new float[] {0.9f, 0.85f}, neighbors);
+    assertNodesEqual(new int[] {10, 12}, neighbors);
+  }
+
+  public void testAddAndEnsureDiversityKeepsAllDiverseNodes() throws IOException {
+    NeighborArray neighbors = new NeighborArray(3, true);
+    neighbors.addInOrder(10, 0.9f);
+    neighbors.addInOrder(11, 0.8f);
+
+    MatrixScorer scorer = new MatrixScorer();
+    scorer.setSimilarity(11, 12, 0.1f);
+    scorer.setSimilarity(12, 10, 0.1f);
+
+    neighbors.addAndEnsureDiversity(12, 0.85f, 99, scorer);
+
+    assertScoresEqual(new float[] {0.9f, 0.85f}, neighbors);
+    assertNodesEqual(new int[] {10, 12}, neighbors);
+  }
+
+  /** A scorer returning pre-defined, directional pairwise similarities keyed by ordinal pair. */
+  private static final class MatrixScorer implements UpdateableRandomVectorScorer {
+    private final Map<Long, Float> similarities = new HashMap<>();
+    private int ordinal;
+
+    void setSimilarity(int base, int other, float similarity) {
+      similarities.put(key(base, other), similarity);
+    }
+
+    private static long key(int base, int other) {
+      return (((long) base) << 32) | (other & 0xffffffffL);
+    }
+
+    @Override
+    public void setScoringOrdinal(int node) {
+      this.ordinal = node;
+    }
+
+    @Override
+    public float score(int node) {
+      Float similarity = similarities.get(key(ordinal, node));
+      if (similarity == null) {
+        throw new IllegalStateException(
+            "no similarity defined for (" + ordinal + ", " + node + ")");
+      }
+      return similarity;
+    }
+
+    @Override
+    public int maxOrd() {
+      throw new UnsupportedOperationException();
+    }
   }
 
   private void assertScoresEqual(float[] scores, NeighborArray neighbors) {
